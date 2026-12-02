@@ -5,6 +5,8 @@
 #include "ggml.h"
 
 
+#include <algorithm>
+#include <numeric>
 #include <set>
 #include <map>
 #include <array>
@@ -305,11 +307,33 @@ create_tensors_helper::create_tensors_helper(llama_model_loader & _ml, llama_mod
 
     if (ml.ncmoe > 0) {
         auto buft = llama_default_buffer_type_cpu(true);
+        const auto & hp = model.hparams;
+        auto cpu_layer_order = [&](int count) {
+            std::vector<int> order(count);
+            std::iota(order.rbegin(), order.rend(), 0);
+            if (hp.n_loops > 1) {
+                const auto tn = LLM_TN(model.arch);
+                auto movable = [&](int i) {
+                    if (model.buft_layer[i].buft == buft) return false;
+                    const std::string name = tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", hp.stored_layer(i));
+                    for (const auto & o : overrides) {
+                        if (std::regex_search(name, o.first)) return false;
+                    }
+                    return true;
+                };
+                std::stable_partition(order.begin(), order.end(), movable);
+                std::stable_partition(order.begin(), order.end(), [&](int i) {
+                    return movable(i) && (uint32_t(i) < hp.loop_start || uint32_t(i) >= hp.loop_end);
+                });
+            }
+            return order;
+        };
         if (model.split_mode == LLAMA_SPLIT_MODE_GRAPH || ml.ncmoe >= n_layer || model.devices.size() < 2) {
             const auto tn = LLM_TN(model.arch);
             int last_layer = n_layer - model.hparams.nextn_predict_layers;
             int ndone = 0;
-            for (int i = last_layer-1; i >= 0; --i) {
+            for (int ip : cpu_layer_order(last_layer)) {
+                const int i = hp.stored_layer(ip);
                 auto d_name = tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i);
                 auto d_meta = ml.get_tensor_meta(d_name.c_str());
                 if (d_meta) {
@@ -377,9 +401,10 @@ create_tensors_helper::create_tensors_helper(llama_model_loader & _ml, llama_mod
                 LLAMA_LOG_INFO("    device %d: %d layers -> %d overrides\n", i, counts[i], n_override[i]);
             }
             // it is better to go backwards to avoid (or at least reduce) issues when there are layers without MoE tensors
-            for (int i = n_layer-1; i >= 0; --i) {
-                int id = model.default_layer_device[i];
+            for (int ip : cpu_layer_order(n_layer)) {
+                int id = model.default_layer_device[ip];
                 if (n_override[id] > 0) {
+                    const int i = hp.stored_layer(ip);
                     std::string pattern = "blk\\." + std::to_string(i) + "\\.(ffn_(up|down|gate|gate_up)_exps\\.weight)";
                     LLAMA_LOG_INFO("Adding override %s=%s\n", pattern.c_str(), ggml_backend_buft_name(buft));
                     this->overrides.emplace_back(std::make_pair(std::regex(pattern), buft));
