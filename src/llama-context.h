@@ -773,8 +773,20 @@ struct llama_context {
     std::vector<qsa_input> inp_qsa;
 
     // the pooled block keys no longer match the raw indexer keys and the next built graph must
-    // pool every block; set on state restore and defrag, cleared by that graph's host fill
+    // pool every block; set on state restore, defrag and a ubatch that changes more blocks than
+    // the window holds, cleared by that graph's host fill
     bool qsa_pooled_stale = false;
+
+    struct qsa_groups {
+        int32_t ratio = 0;
+        std::vector<int32_t>      blk_of;
+        std::vector<llama_seq_id> owner;
+        std::vector<int32_t>      blk_cells;
+        std::vector<llama_pos>    blk_pos;
+        std::vector<int32_t>      fresh;
+    };
+    std::vector<qsa_groups> qsa_grp;
+    int32_t qsa_n_seq = 1;
 
     // token at each position of a sequence, read by the PLE n-gram hash
     std::map<llama_seq_id, std::vector<llama_token>> ple_hist;

@@ -6334,9 +6334,6 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
     }
 
     for (auto & qsa : lctx.inp_qsa) {
-        // blocks are keyed by CELL index, so concurrent sequences never claim the same slot.
-        // Interleaved they are approximate, not broken: a block takes its first member's rope
-        // position, and one spanning a sequence boundary is dropped from the cut below
         GGML_ASSERT(ggml_backend_buffer_is_host(qsa.bias->buffer));
 
         const int32_t n_kv     = qsa.cell_blk->ne[0];
@@ -6357,58 +6354,25 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
             std::fill(dst_w, dst_w + ggml_nelements(qsa.head_w), 1.0f);
         }
 
-        // -1 where the block cannot be pooled. Block 0 stands in so the gather stays in range;
-        // the bias below is what keeps those out of the ranking
-        std::vector<int32_t> blk_of(n_kv, -1);
+        const auto & grp = *std::find_if(lctx.qsa_grp.begin(), lctx.qsa_grp.end(),
+                [r](const llama_context::qsa_groups & g) { return g.ratio == r; });
+        const std::vector<int32_t> & blk_of = grp.blk_of;
         std::vector<llama_pos> cell_pos(n_kv, -1);
-        std::vector<int32_t> filled(n_blocks, 0);
-        std::vector<llama_seq_id> blk_seq(n_blocks, -1);
-        std::vector<bool> blk_mixed(n_blocks, false);
-        std::vector<int32_t> blk_cells(r*n_blocks, 0);
-        std::vector<llama_pos> blk_pos(n_blocks, -1);
-
         for (int32_t j = 0; j < n_kv; ++j) {
-            const auto & cell = kv_self.cells[j];
-            if (cell.is_empty()) {
-                continue;
+            if (!kv_self.cells[j].is_empty()) {
+                cell_pos[j] = kv_self.cells[j].pos;
             }
-
-            const llama_pos p = cell.pos;
-            const int32_t   b = j/r;
-
-            const llama_seq_id sid = *cell.seq_id.begin();
-            if (blk_seq[b] < 0) {
-                blk_seq[b] = sid;
-            } else if (blk_seq[b] != sid) {
-                blk_mixed[b] = true;
-            }
-
-            blk_of[j]   = (int32_t) b;
-            cell_pos[j] = p;
-            blk_cells[b*r + j%r] = j;
-            if (blk_pos[b] < 0 || p < blk_pos[b]) {
-                blk_pos[b] = p;
-            }
-            filled[b]++;
         }
 
         // only these blocks can have changed. A short window repeats its last entry, so the
         // scatter writes the same correct value twice rather than an unrelated block
         std::vector<int32_t> touched;
-        touched.reserve(n_win);
         if (lctx.qsa_pooled_stale) {
             for (int32_t b = 0; b < n_blocks; ++b) {
                 touched.push_back((int32_t) b);
             }
-        } else
-        for (int32_t i = 0; i < n_tokens && i < batch.n_tokens; ++i) {
-            const int32_t b = (int32_t) ((kv_self.head + i)/r);
-            if (b < n_blocks && std::find(touched.begin(), touched.end(), b) == touched.end()) {
-                touched.push_back(b);
-                if ((int32_t) touched.size() == n_win) {
-                    break;
-                }
-            }
+        } else {
+            touched = grp.fresh;
         }
         if (touched.empty()) {
             touched.push_back(0);
@@ -6417,25 +6381,19 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         for (int32_t w = 0; w < n_win; ++w) {
             const int32_t b = touched[std::min<size_t>(w, touched.size() - 1)];
             dst_win_blk[w] = b;
-            std::copy_n(blk_cells.begin() + b*r, r, dst_win_cells + w*r);
-            // the block's own first position, which equals b*r only while a single sequence
-            // fills the cache from zero
-            const int32_t bp = blk_pos[b] < 0 ? 0 : (int32_t) blk_pos[b];
+            std::copy_n(grp.blk_cells.begin() + b*r, r, dst_win_cells + w*r);
+            const int32_t bp = grp.blk_pos[b] < 0 ? 0 : (int32_t) grp.blk_pos[b];
             for (int32_t sec = 0; sec < GGML_MROPE_SECTIONS; ++sec) {
                 dst_win_pos[sec*n_win + w] = bp;
             }
         }
 
         for (int32_t j = 0; j < n_kv; ++j) {
-            const int32_t b = blk_of[j];
-            if (b >= 0 && (filled[b] < r || blk_mixed[b])) {
-                blk_of[j] = -1;
-            }
             dst_cell_blk[j] = blk_of[j] < 0 ? 0 : blk_of[j];
         }
 
-        // the whole cut: -inf for a cell the query cannot see or an unpoolable block, a boost for the
-        // incomplete block the query sits in and for the hidden cells that fill the top-k slots it leaves free
+        // the whole cut: -inf for a cell the query cannot see, an unpoolable block or another sequence's block,
+        // a boost for the incomplete block the query sits in and for the hidden cells that fill the top-k slots it leaves free
         const ggml_half h_boost = ggml_fp32_to_fp16(65504.f);
         const ggml_half h_inf   = ggml_fp32_to_fp16(-INFINITY);
         const ggml_half h_zero  = ggml_fp32_to_fp16(0.0f);
@@ -6443,10 +6401,20 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         for (int32_t j = 0; j < n_kv; ++j) {
             base_bias[j] = blk_of[j] < 0 ? h_inf : h_zero;
         }
-        const llama_seq_id seq0 = batch.n_tokens > 0 ? batch.seq_id[0][0] : 0;
-        std::vector<uint8_t> in_seq0(n_kv);
-        for (int32_t j = 0; j < n_kv; ++j) {
-            in_seq0[j] = kv_self.cells[j].has_seq_id(seq0);
+        std::vector<llama_seq_id> vis_seq;
+        std::vector<std::vector<uint8_t>> vis;
+        std::vector<int32_t> tok_vis(n_tokens);
+        for (int32_t i = 0; i < n_tokens; ++i) {
+            const llama_seq_id s = batch.seq_id[i][0];
+            auto it = std::find(vis_seq.begin(), vis_seq.end(), s);
+            if (it == vis_seq.end()) {
+                auto & v = vis.emplace_back(n_kv);
+                for (int32_t j = 0; j < n_kv; ++j) {
+                    v[j] = kv_self.cells[j].has_seq_id(s);
+                }
+                it = vis_seq.insert(vis_seq.end(), s);
+            }
+            tok_vis[i] = it - vis_seq.begin();
         }
         auto fill_bias = [&](int32_t i0, int32_t i1) {
             for (int32_t i = i0; i < i1; ++i) {
@@ -6454,17 +6422,21 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                 ggml_half * cur_bias = dst_bias + (size_t) i*n_kv;
 
                 const llama_pos    q          = batch.pos[i];
-                const llama_seq_id seq        = batch.seq_id[i][0];
                 const llama_pos    tail_start = (q + 1)/r*r;
 
                 const llama_pos * pos_j  = cell_pos.data();
                 const ggml_half * base_j = base_bias.data();
+                const uint8_t   * in_seq = vis[tok_vis[i]].data();
                 auto visible = [&](int32_t j) {
-                    return pos_j[j] >= 0 && pos_j[j] <= q && (seq == seq0 ? in_seq0[j] : kv_self.cells[j].has_seq_id(seq));
+                    return pos_j[j] >= 0 && pos_j[j] <= q && in_seq[j];
+                };
+                auto holds = [&](int32_t b) {
+                    return std::all_of(grp.blk_cells.begin() + b*r, grp.blk_cells.begin() + b*r + r, [&](int32_t c) { return in_seq[c] != 0; });
                 };
                 for (int32_t j = 0; j < n_kv; ++j) {
                     cur_bias[j] = !visible(j) ? h_inf
                                 : pos_j[j] >= tail_start ? h_boost // max. fp16 value in case math is done with fp16 precision
+                                : grp.owner[j] >= 0 && !holds(grp.blk_of[j]) ? h_inf
                                 : base_j[j];
                 }
                 int32_t n_spare = r - 1 - (q + 1 - tail_start);
@@ -6489,10 +6461,9 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         } else {
             fill_bias(0, n_tokens);
         }
-
-        // a reused graph was built with the narrow window, so clearing on `touched` alone would
-        // leave the blocks it could not reach at zero
-        lctx.qsa_pooled_stale = (int32_t) touched.size() > n_win;
+    }
+    if (!lctx.inp_qsa.empty()) {
+        lctx.qsa_pooled_stale = false;
     }
 
     if (batch.token && lctx.inp_tokens) {
@@ -7821,6 +7792,169 @@ static bool prepare_mtp_graph_inputs(
     return true;
 }
 
+static void llama_qsa_group(llama_context & lctx, int32_t n_kv, const llama_batch & batch) {
+    const auto & kv = lctx.kv_self;
+    const auto & hp = lctx.model.hparams;
+    for (uint32_t il = 0; il < hp.n_layer; ++il) {
+        const int32_t r = (int32_t) hp.dsv4_compress_ratios[il];
+        if (r > 0 && std::none_of(lctx.qsa_grp.begin(), lctx.qsa_grp.end(), [r](const auto & g) { return g.ratio == r; })) {
+            lctx.qsa_grp.emplace_back();
+            lctx.qsa_grp.back().ratio = r;
+        }
+    }
+    std::vector<llama_seq_id> useq;
+    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+        for (int32_t k = 0; k < batch.n_seq_id[i]; ++k) {
+            if (std::find(useq.begin(), useq.end(), batch.seq_id[i][k]) == useq.end()) {
+                useq.push_back(batch.seq_id[i][k]);
+            }
+        }
+    }
+    lctx.qsa_n_seq = std::max<int32_t>(1, (int32_t) useq.size());
+
+    const uint32_t w0 = kv.head;
+    const uint32_t w1 = kv.head + batch.n_tokens;
+    auto key = [](llama_seq_id s, llama_pos g) { return ((uint64_t) (uint32_t) s << 32) | (uint32_t) g; };
+    bool overflow = false;
+    for (auto & g : lctx.qsa_grp) {
+        const int32_t r        = g.ratio;
+        const int32_t n_blocks = (n_kv + r - 1)/r;
+        const int32_t n_max    = ((int32_t) kv.size + r - 1)/r;
+        if (lctx.qsa_pooled_stale || (int32_t) g.blk_pos.size() != n_max) {
+            g.blk_of.assign(kv.size, -1);
+            g.owner.assign(kv.size, -1);
+            g.blk_cells.assign((size_t) r*n_max, 0);
+            g.blk_pos.assign(n_max, -1);
+        }
+        g.fresh.clear();
+
+        int32_t next = 0;
+        auto release = [&](int32_t b) {
+            for (int32_t k = 0; k < r; ++k) {
+                const int32_t c = g.blk_cells[b*r + k];
+                if (g.blk_of[c] == b) {
+                    g.blk_of[c] = -1;
+                    g.owner[c]  = -1;
+                }
+                g.blk_cells[b*r + k] = 0;
+            }
+            g.blk_pos[b] = -1;
+            next = std::min(next, b);
+        };
+        std::vector<llama_seq_id> cs;
+        auto common = [&](int32_t b) {
+            cs.clear();
+            for (llama_seq_id s : kv.cells[g.blk_cells[b*r]].seq_id) {
+                bool all = true;
+                for (int32_t k = 1; k < r && all; ++k) {
+                    all = kv.cells[g.blk_cells[b*r + k]].has_seq_id(s);
+                }
+                if (all) {
+                    cs.push_back(s);
+                }
+            }
+            return cs.empty() ? -1 : cs[0];
+        };
+        auto mark = [&](int32_t b) {
+            bool pure = true;
+            for (int32_t k = 0; k < r; ++k) {
+                const int32_t c = g.blk_cells[b*r + k];
+                const bool mine = kv.cells[c].seq_id.size() == cs.size();
+                g.owner[c] = mine ? -1 : cs[0];
+                pure = pure && mine;
+            }
+            return pure;
+        };
+
+        std::vector<int32_t> impure;
+        for (int32_t b = 0; b < n_max; ++b) {
+            if (g.blk_pos[b] < 0) {
+                continue;
+            }
+            bool ok = b < n_blocks;
+            for (int32_t k = 0; k < r && ok; ++k) {
+                const uint32_t c = g.blk_cells[b*r + k];
+                const auto & cell = kv.cells[c];
+                ok = (int32_t) c < n_kv && !cell.is_empty() && cell.pos >= g.blk_pos[b] && cell.pos < g.blk_pos[b] + r && (c < w0 || c >= w1);
+            }
+            if (!ok || common(b) < 0) {
+                release(b);
+            } else if (!mark(b)) {
+                impure.push_back(b);
+            }
+        }
+
+        std::vector<std::pair<uint64_t, int32_t>> cand;
+        for (int32_t c = 0; c < n_kv; ++c) {
+            const auto & cell = kv.cells[c];
+            if (!cell.is_empty() && g.blk_of[c] < 0) {
+                for (llama_seq_id s : cell.seq_id) {
+                    cand.emplace_back(key(s, cell.pos/r), c);
+                }
+            }
+        }
+        for (int32_t b : impure) {
+            common(b);
+            for (int32_t k = 0; k < r; ++k) {
+                const int32_t c = g.blk_cells[b*r + k];
+                for (llama_seq_id s : kv.cells[c].seq_id) {
+                    if (std::find(cs.begin(), cs.end(), s) == cs.end()) {
+                        cand.emplace_back(key(s, kv.cells[c].pos/r), c);
+                    }
+                }
+            }
+        }
+        std::sort(cand.begin(), cand.end());
+
+        // of blocks that share cells, the lowest sequence gets the slot; a sequence whose block there has other cells cannot select it
+        std::vector<int32_t> mem, hit;
+        for (size_t i0 = 0, i1; i0 < cand.size(); i0 = i1) {
+            for (i1 = i0; i1 < cand.size() && cand[i1].first == cand[i0].first; ++i1) {}
+            if ((int32_t) (i1 - i0) != r) {
+                continue;
+            }
+            const llama_seq_id s = (llama_seq_id) (cand[i0].first >> 32);
+            mem.clear();
+            hit.clear();
+            for (size_t i = i0; i < i1; ++i) {
+                mem.push_back(cand[i].second);
+                const int32_t b = g.blk_of[cand[i].second];
+                if (b >= 0 && std::find(hit.begin(), hit.end(), b) == hit.end()) {
+                    hit.push_back(b);
+                }
+            }
+            if (hit.size() == 1 && std::equal(mem.begin(), mem.end(), g.blk_cells.begin() + hit[0]*r)) {
+                continue;
+            }
+            if (std::any_of(hit.begin(), hit.end(), [&](int32_t b) { return common(b) < s; })) {
+                continue;
+            }
+            for (int32_t b : hit) {
+                release(b);
+            }
+            int32_t b = mem[0]/r;
+            if (mem[0] % r != 0 || mem[r - 1] != mem[0] + r - 1 || g.blk_pos[b] >= 0) {
+                while (g.blk_pos[next] >= 0) {
+                    ++next;
+                }
+                b = next;
+            }
+            for (int32_t k = 0; k < r; ++k) {
+                g.blk_of[mem[k]] = b;
+                g.blk_cells[b*r + k] = mem[k];
+            }
+            g.blk_pos[b] = (llama_pos) (uint32_t) cand[i0].first*r;
+            common(b);
+            mark(b);
+            g.fresh.push_back(b);
+        }
+        overflow = overflow || (int32_t) g.fresh.size() > std::min(n_blocks, (batch.n_tokens + r - 1)/r + lctx.qsa_n_seq);
+    }
+    if (overflow) {
+        lctx.qsa_pooled_stale = true;
+    }
+}
+
 // decode a batch of tokens by evaluating the transformer
 //
 //   - lctx:      llama context
@@ -8125,6 +8259,9 @@ static int llama_decode_internal(
                 const uint32_t pad = llama_kv_cache::get_padding(cparams.flash_attn);
                 auto max_cell = llama_kv_cache_used_max(kv_self);
                 kv_self.n = std::min(kv_self.size, std::max(pad, GGML_PAD(max_cell + kv_self.qsa_spare, pad)));
+            }
+            if (!kv_self.kp_l.empty()) {
+                llama_qsa_group(lctx, (int32_t) kv_self.n, u_batch);
             }
 
             // must run before can_reuse_graph()
@@ -8889,8 +9026,8 @@ static void llama_kv_cache_defrag_internal(struct llama_context & lctx) {
         return;
     }
 
-    // blocks are keyed by cell index, so moving cells changes every touched block's membership;
-    // the pooled block keys must be rebuilt from the moved indexer keys
+    // moving cells changes the member cells of the blocks; the pooled block keys must be rebuilt
+    // from the moved indexer keys
     lctx.qsa_pooled_stale = !kv_self.kp_l.empty();
 
     // defrag moves cells from the end of the cache into earlier holes

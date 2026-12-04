@@ -309,9 +309,9 @@ static ggml_tensor * qwen4exp_qsa_mask(
 
     const int32_t n_blocks = (n_kv + r - 1)/r;
 
-    // a raw key never changes once written, so only the blocks this ubatch wrote need pooling
-    // again: n_tokens consecutive cells span n_tokens/r, plus one when the run straddles
-    const int32_t n_win = lctx.qsa_pooled_stale ? n_blocks : std::min(n_blocks, (n_tokens + r - 1)/r + 1);
+    // a raw key never changes once written, so only the blocks this ubatch completed need pooling
+    // again: n_tokens tokens complete n_tokens/r blocks, plus one per sequence whose run straddles
+    const int32_t n_win = lctx.qsa_pooled_stale ? n_blocks : std::min(n_blocks, (n_tokens + r - 1)/r + lctx.qsa_n_seq);
 
     llama_context::qsa_input * inp = nullptr;
     for (auto & q : lctx.inp_qsa) {
