@@ -2997,6 +2997,17 @@ static void ggml_cuda_mul_mat_batched_cublas(ggml_backend_cuda_context & ctx, co
     }
 }
 
+// the next MUL_MAT on src1 if its weight rows follow those of node i in the same tensor
+static int ggml_cuda_next_adjacent_rows(const ggml_cgraph * cgraph, int i, const ggml_tensor * src1) {
+    int j = i + 1;
+    while (j < cgraph->n_nodes && ggml_is_noop(cgraph->nodes[j])) ++j;
+    if (j == cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_MUL_MAT || cgraph->nodes[j]->src[1] != src1) return -1;
+    auto a = cgraph->nodes[i]->src[0];
+    auto b = cgraph->nodes[j]->src[0];
+    return a->view_src && b->view_src == a->view_src && b->type == a->type &&
+           b->view_offs == a->view_offs + a->ne[1]*a->nb[1] ? j : -1;
+}
+
 static int ggml_cuda_mul_mat_q(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const ggml_cgraph * cgraph, int node_n, bool is_gemv) {
 
@@ -3048,6 +3059,11 @@ static int ggml_cuda_mul_mat_q(ggml_backend_cuda_context & ctx, const ggml_tenso
                  (const char *)dst->src[0]->data, nullptr, src1_quantized.get(), (float *)cgraph->nodes[node_n+1]->data,
                  0, dst->src[0]->ne[1], src1->ne[1], ne10_padded, stream);
             ++node_n;
+        } else if (int next = fusion && cgraph ? ggml_cuda_next_adjacent_rows(cgraph, node_n, src1) : -1; next > 0) {
+            ggml_cuda_op_mul_mat_vec_q_two_dst(src0, cgraph->nodes[next]->src[0], dst, cgraph->nodes[next],
+                    src1_quantized.get(), ne10_padded, stream);
+            CUDA_CHECK(cudaGetLastError());
+            node_n = next;
         } else {
             ggml_cuda_op_mul_mat_vec_q(ctx, src0, src1, dst, (const char *)src0->data, nullptr, src1_quantized.get(), (float *)dst->data,
                     0, src0->ne[1], src1->ne[1], ne10_padded, stream);
@@ -3086,6 +3102,10 @@ static int ggml_cuda_mul_mat_q(ggml_backend_cuda_context & ctx, const ggml_tenso
                         (const char *)dst->src[0]->data, nullptr, src1_quantized.get(), (float *)cgraph->nodes[node_n+2]->data,
                         0, dst->src[0]->ne[1], src1->ne[1], ne10_padded, stream);
                 ++node_n;
+            } else if (int next = fusion ? ggml_cuda_next_adjacent_rows(cgraph, node_n+1, src1) : -1; next > 0) {
+                ggml_cuda_op_mul_mat_vec_q_two_dst(dst->src[0], cgraph->nodes[next]->src[0], dst, cgraph->nodes[next],
+                        src1_quantized.get(), ne10_padded, stream);
+                node_n = next - 1;
             } else {
                 ggml_cuda_op_mul_mat_vec_q(ctx, dst->src[0], src1, dst, (const char *)dst->src[0]->data, nullptr, src1_quantized.get(),
                         (float *)dst->data, 0, dst->src[0]->ne[1], src1->ne[1], ne10_padded, stream);

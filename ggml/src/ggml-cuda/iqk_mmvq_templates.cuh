@@ -35,11 +35,12 @@ constexpr int __device__ ggml_cuda_actual_row0(int row0) {
     }
 }
 
-template <ggml_type type, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda, int ncols_y, int n_interleaved = 1, vec_dot_q_tail_cuda_t vec_dot_tail = nullptr>
+template <ggml_type type, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda, int ncols_y, int n_interleaved = 1, vec_dot_q_tail_cuda_t vec_dot_tail = nullptr, bool two_dst = false>
 static __device__ void iqk_mul_mat_vec_q_kernel(
     const void * __restrict__ vx, const void * __restrict__ vy,
     const float * bias, float * __restrict__ dst,
-    const int ncols_x, const int nrows_x, const int nrows_y, const int nrows_dst, const int64_t row_size) {
+    const int ncols_x, const int nrows_x, const int nrows_y, const int nrows_dst, const int64_t row_size,
+    float * __restrict__ dst_b = nullptr, const int nrows_a = 0) {
 
     constexpr int qk  = ggml_cuda_type_traits<type>::qk;
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
@@ -134,7 +135,16 @@ static __device__ void iqk_mul_mat_vec_q_kernel(
         }
 
         if (threadIdx.x < rows_per_cuda_block && (rows_per_cuda_block == 1 || row0 + threadIdx.x < nrows_dst)) {
-            dst[j*nrows_dst + row0 + threadIdx.x] = bias ? tmp[j][threadIdx.x] + bias[row0 + threadIdx.x] : tmp[j][threadIdx.x];
+            if constexpr (two_dst) {
+                const int row = row0 + threadIdx.x;
+                if (row < nrows_a) {
+                    dst[row] = tmp[j][threadIdx.x];
+                } else {
+                    dst_b[row - nrows_a] = tmp[j][threadIdx.x];
+                }
+            } else {
+                dst[j*nrows_dst + row0 + threadIdx.x] = bias ? tmp[j][threadIdx.x] + bias[row0 + threadIdx.x] : tmp[j][threadIdx.x];
+            }
         }
     }
 }
@@ -367,6 +377,16 @@ static __global__ void iqk_mul_mat_vec_q(
     }
 }
 
+template <ggml_type type, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda, int n_interleaved = 1, vec_dot_q_tail_cuda_t vec_dot_tail = nullptr>
+#if !(defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__))
+__launch_bounds__(4*WARP_SIZE, 1)
+#endif // !(defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__))
+static __global__ void iqk_mul_mat_vec_q_two_dst(
+    const void * __restrict__ vx, const void * __restrict__ vy, float * dst, float * dst_b,
+    const int ncols_x, const int nrows_x, const int nrows_y, const int64_t row_size, const int nrows_a) {
+    iqk_mul_mat_vec_q_kernel<type, vdr, vec_dot_q_cuda, 1, n_interleaved, vec_dot_tail, true>(vx, vy, nullptr, dst, ncols_x, nrows_x, nrows_y, nrows_x, row_size, dst_b, nrows_a);
+}
+
 template <ggml_type type, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda, int ncols_y, int n_interleaved = 1, vec_dot_q_tail_cuda_t vec_dot_tail = nullptr>
 #if !(defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__))
 // tell the compiler to use as many registers as it wants, see nwarps definition below
@@ -501,6 +521,14 @@ static void iqk_mul_mat_vec_q_cuda(const mmvq_args & args, cudaStream_t stream) 
 #if !defined(GGML_USE_MUSA)
             if constexpr (n_interleaved == 1) {
                 if (GGML_CUDA_CC_IS_NVIDIA(cc) && args.ncols_x <= iqk_mmvq_short_row_max) {
+                    if (args.dst_b) {
+                        const int nrows_b = args.nrows_x - args.nrows_a;
+                        iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 1, 1, vec_dot_tail, true><<<(args.nrows_a + block_dims.y - 1) / block_dims.y, block_dims, 0, stream>>>(
+                                args.vx_u, args.vy, args.dst, nullptr, nullptr, args.ncols_x, args.nrows_a, args.nrows_y, args.nrows_a, row_size, 0, 0, 0, 0, 0);
+                        iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 1, 1, vec_dot_tail, true><<<(nrows_b + block_dims.y - 1) / block_dims.y, block_dims, 0, stream>>>(
+                                (const char *)args.vx_u + args.nrows_a*row_size, args.vy, args.dst_b, nullptr, nullptr, args.ncols_x, nrows_b, args.nrows_y, nrows_b, row_size, 0, 0, 0, 0, 0);
+                        break;
+                    }
                     const dim3 block_nums_s((args.nrows_x + block_dims.y - 1) / block_dims.y, args.ne2, 1);
                     iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 1, 1, vec_dot_tail, true><<<block_nums_s, block_dims, 0, stream>>>(
                             args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
@@ -510,6 +538,11 @@ static void iqk_mul_mat_vec_q_cuda(const mmvq_args & args, cudaStream_t stream) 
                 }
             }
 #endif // !defined(GGML_USE_MUSA)
+            if (args.dst_b) {
+                iqk_mul_mat_vec_q_two_dst<type, vdr, vec_dot_q_cuda, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(
+                        args.vx_u, args.vy, args.dst, args.dst_b, args.ncols_x, args.nrows_x, args.nrows_y, row_size, args.nrows_a);
+                break;
+            }
             iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 1, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(
                     args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
                     args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst,

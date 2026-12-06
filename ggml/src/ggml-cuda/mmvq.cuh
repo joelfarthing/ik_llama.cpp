@@ -29,6 +29,9 @@ void ggml_cuda_op_mul_mat_vec_q(ggml_backend_cuda_context & ctx,
     const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
     const int64_t src1_padded_row_size, cudaStream_t stream);
 
+void ggml_cuda_op_mul_mat_vec_q_two_dst(const ggml_tensor * src0, const ggml_tensor * src0_b, ggml_tensor * dst, ggml_tensor * dst_b,
+    const char * src1_ddq_i, const int64_t src1_padded_row_size, cudaStream_t stream);
+
 bool ggml_cuda_mmvq_type_supported(ggml_type src0_type);
 
 void ggml_cuda_op_mul_mat_vec_q_3D(ggml_backend_cuda_context & ctx,
