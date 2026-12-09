@@ -8,6 +8,8 @@
 #include "common.h"
 #include "llama.h"
 
+#include <nlohmann/json.hpp>
+
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -19,6 +21,7 @@
 #include <vector>
 #include <array>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <cstdlib>
 #include <cerrno>
@@ -328,6 +331,22 @@ struct kl_divergence_result {
     float  max_p_diff       = 0.0f;
     size_t n_same_top       = 0.0;
     size_t count            = 0.0;
+
+    void add(const kl_divergence_result & o) {
+        sum_nll          += o.sum_nll;
+        sum_nll2         += o.sum_nll2;
+        sum_nll_base     += o.sum_nll_base;
+        sum_nll_base2    += o.sum_nll_base2;
+        sum_nll_nll_base += o.sum_nll_nll_base;
+        sum_kld          += o.sum_kld;
+        sum_kld2         += o.sum_kld2;
+        sum_p_diff       += o.sum_p_diff;
+        sum_p_diff2      += o.sum_p_diff2;
+        sum_p_diff4      += o.sum_p_diff4;
+        n_same_top       += o.n_same_top;
+        max_p_diff        = std::max(max_p_diff, o.max_p_diff);
+        count            += o.count;
+    }
 };
 
 static std::pair<double, float> log_softmax(int n_vocab, const float * logits, const uint16_t * base_log_prob, int tok, kl_divergence_result & kld) {
@@ -403,19 +422,7 @@ static void process_logits(int n_vocab, const float * logits, const int * tokens
             std::unique_lock<std::mutex> lock(mutex);
             int i = counter++;
             if (i >= n_token) {
-                kld.sum_nll          += local_kld.sum_nll;
-                kld.sum_nll2         += local_kld.sum_nll2;
-                kld.sum_nll_base     += local_kld.sum_nll_base;
-                kld.sum_nll_base2    += local_kld.sum_nll_base2;
-                kld.sum_nll_nll_base += local_kld.sum_nll_nll_base;
-                kld.sum_kld          += local_kld.sum_kld;
-                kld.sum_kld2         += local_kld.sum_kld2;
-                kld.sum_p_diff       += local_kld.sum_p_diff;
-                kld.sum_p_diff2      += local_kld.sum_p_diff2;
-                kld.sum_p_diff4      += local_kld.sum_p_diff4;
-                kld.n_same_top       += local_kld.n_same_top;
-                kld.max_p_diff        = std::max(kld.max_p_diff, local_kld.max_p_diff);
-                kld.count            += local_kld.count;
+                kld.add(local_kld);
                 break;
             }
             lock.unlock();
@@ -1790,6 +1797,27 @@ static void multiple_choice_score(llama_context * ctx, const gpt_params & params
     printf("\n");
 }
 
+static std::pair<double, double> mean_and_uncertainty(double sum, double sum2, size_t count) {
+    if (count < 1) {
+        return std::make_pair(0., 0.);
+    }
+    double f = sum/count;
+    double df = sum2/count - f*f;
+    df = df > 0 && count > 10 ? sqrt(df/(count-1)) : 0.;
+    return std::make_pair(f, df);
+}
+
+static double covariance(double suma, double sumb, double sumab, size_t count) {
+    if (count < 10) {
+        return 0.0;
+    }
+    double var = sumab/count - (suma/count)*(sumb/count);
+    var /= count - 1;
+    return var;
+}
+
+static void print_kld_statistics(const kl_divergence_result & kld, std::vector<float> & kld_values, std::vector<float> & p_diff_values);
+
 static void kl_divergence(llama_context * ctx, const gpt_params & params) {
     if (params.logits_file.empty()) {
         fprintf(stderr, "%s: you must provide a name of a file containing the log probabilities of the base model\n", __func__);
@@ -1848,24 +1876,6 @@ static void kl_divergence(llama_context * ctx, const gpt_params & params) {
     }
 
     std::vector<std::thread> workers(std::thread::hardware_concurrency() - 1);
-
-    auto mean_and_uncertainty = [] (double sum, double sum2, size_t count) {
-        if (count < 1) {
-            return std::make_pair(0., 0.);
-        }
-        double f = sum/count;
-        double df = sum2/count - f*f;
-        df = df > 0 && count > 10 ? sqrt(df/(count-1)) : 0.;
-        return std::make_pair(f, df);
-    };
-    auto covariance = [] (double suma, double sumb, double sumab, size_t count) {
-        if (count < 10) {
-            return 0.0;
-        }
-        double var = sumab/count - (suma/count)*(sumb/count);
-        var /= count - 1;
-        return var;
-    };
 
     kl_divergence_result kld;
     auto    kld_ptr =    kld_values.data();
@@ -1967,6 +1977,10 @@ static void kl_divergence(llama_context * ctx, const gpt_params & params) {
     }
     printf("\n");
 
+    print_kld_statistics(kld, kld_values, p_diff_values);
+}
+
+static void print_kld_statistics(const kl_divergence_result & kld, std::vector<float> & kld_values, std::vector<float> & p_diff_values) {
     if (kld.count < 100) return; // we do not wish to do statistics on so few values
 
     std::sort(kld_values.begin(), kld_values.end());
@@ -2066,6 +2080,272 @@ static void kl_divergence(llama_context * ctx, const gpt_params & params) {
 
 }
 
+struct kld_trace_span {
+    int begin;
+    int end;
+    std::string type;
+};
+
+struct kld_trace_row {
+    std::vector<llama_token> tokens;
+    int n_input;
+    std::string conversation;
+    std::vector<kld_trace_span> spans;
+};
+
+static bool load_kld_trace(const std::string & fname, int n_vocab, std::vector<kld_trace_row> & rows) {
+    std::ifstream f(fname);
+    if (!f) {
+        fprintf(stderr, "%s: failed to open %s\n", __func__, fname.c_str());
+        return false;
+    }
+    nlohmann::json trace;
+    try {
+        trace = nlohmann::json::parse(f);
+        if (trace.contains("vocab_size") && trace.at("vocab_size").get<int>() != n_vocab) {
+            fprintf(stderr, "%s: %s was made for a vocabulary of %d tokens, the model has %d\n", __func__, fname.c_str(),
+                    trace.at("vocab_size").get<int>(), n_vocab);
+            return false;
+        }
+        const auto & jrows = trace.at("rows");
+        for (size_t i = 0; i < jrows.size(); ++i) {
+            const auto & jr = jrows[i];
+            kld_trace_row row;
+            row.tokens = jr.at("input_ids").get<std::vector<llama_token>>();
+            const auto response = jr.at("response_ids").get<std::vector<llama_token>>();
+            row.n_input = row.tokens.size();
+            if (row.n_input < 1 || response.empty()) {
+                fprintf(stderr, "%s: row %zu has an empty context or response\n", __func__, i);
+                return false;
+            }
+            row.tokens.insert(row.tokens.end(), response.begin(), response.end());
+            for (auto t : row.tokens) {
+                if (t < 0 || t >= n_vocab) {
+                    fprintf(stderr, "%s: row %zu has token %d outside the vocabulary\n", __func__, i, t);
+                    return false;
+                }
+            }
+            if (jr.contains("conversation")) {
+                const auto & c = jr.at("conversation");
+                row.conversation = c.is_string() ? c.get<std::string>() : c.dump();
+            } else {
+                row.conversation = std::to_string(i);
+            }
+            if (jr.contains("spans")) {
+                for (const auto & js : jr.at("spans")) {
+                    kld_trace_span span{js.at(0).get<int>(), js.at(1).get<int>(), js.at(2).get<std::string>()};
+                    if (span.begin < 0 || span.end <= span.begin || span.end > (int)response.size()) {
+                        fprintf(stderr, "%s: row %zu has span [%d, %d) outside its response of %zu tokens\n", __func__, i,
+                                span.begin, span.end, response.size());
+                        return false;
+                    }
+                    row.spans.push_back(std::move(span));
+                }
+            }
+            rows.push_back(std::move(row));
+        }
+    } catch (const std::exception & e) {
+        fprintf(stderr, "%s: failed to parse %s: %s\n", __func__, fname.c_str(), e.what());
+        return false;
+    }
+    if (rows.empty()) {
+        fprintf(stderr, "%s: %s has no rows\n", __func__, fname.c_str());
+        return false;
+    }
+    return true;
+}
+
+static uint64_t kld_trace_hash(const std::vector<kld_trace_row> & rows) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    auto mix = [&h] (uint32_t v) {
+        for (int k = 0; k < 4; ++k) {
+            h ^= (v >> 8*k) & 0xff;
+            h *= 0x100000001b3ull;
+        }
+    };
+    for (const auto & row : rows) {
+        mix(row.n_input);
+        mix((uint32_t)row.tokens.size());
+        for (auto t : row.tokens) mix(t);
+    }
+    return h;
+}
+
+// Scores only the response tokens of each row: the logits at positions n_input-1 .. n_tokens-2.
+// Without --kl-divergence it reports the response-token perplexity and, with --kl-divergence-base, saves the log-probs.
+static void kl_divergence_trace(llama_context * ctx, const gpt_params & params) {
+    const int n_vocab = llama_n_vocab(llama_get_model(ctx));
+    std::vector<kld_trace_row> rows;
+    if (!load_kld_trace(params.kld_trace, n_vocab, rows)) {
+        return;
+    }
+    const int n_rows = rows.size();
+    const uint64_t hash = kld_trace_hash(rows);
+
+    int n_scored = 0;
+    int max_len = 0;
+    for (const auto & row : rows) {
+        n_scored += row.tokens.size() - row.n_input;
+        max_len = std::max(max_len, (int)row.tokens.size());
+    }
+    if (max_len > (int)llama_n_ctx(ctx)) {
+        fprintf(stderr, "%s: the longest row has %d tokens, the context is %u. Increase it with -c and retry\n", __func__, max_len, llama_n_ctx(ctx));
+        return;
+    }
+    fprintf(stderr, "%s: %d rows, %d scored tokens, longest row %d tokens\n", __func__, n_rows, n_scored, max_len);
+
+    const bool compare = params.kl_divergence;
+    if (compare && params.logits_file.empty()) {
+        fprintf(stderr, "%s: --kl-divergence needs the base log-probs given with --kl-divergence-base\n", __func__);
+        return;
+    }
+
+    std::ofstream out;
+    std::ifstream in;
+    static const char magic[8] = {'_','k','l','d','t','r','1','_'};
+    if (compare) {
+        in.open(params.logits_file, std::ios::binary);
+        char check[8];
+        uint32_t f_vocab = 0, f_rows = 0;
+        uint64_t f_hash = 0;
+        in.read(check, 8);
+        in.read((char *)&f_vocab, sizeof(f_vocab));
+        in.read((char *)&f_rows, sizeof(f_rows));
+        in.read((char *)&f_hash, sizeof(f_hash));
+        if (in.fail() || memcmp(check, magic, 8) != 0) {
+            fprintf(stderr, "%s: %s is not a trace log-prob file\n", __func__, params.logits_file.c_str());
+            return;
+        }
+        if ((int)f_vocab != n_vocab || (int)f_rows != n_rows || f_hash != hash) {
+            fprintf(stderr, "%s: %s was written for another trace or vocabulary (vocab %u, rows %u)\n", __func__,
+                    params.logits_file.c_str(), f_vocab, f_rows);
+            return;
+        }
+    } else if (!params.logits_file.empty()) {
+        out.open(params.logits_file, std::ios::binary);
+        if (!out) {
+            fprintf(stderr, "%s: failed to open %s for writing\n", __func__, params.logits_file.c_str());
+            return;
+        }
+        const uint32_t f_vocab = n_vocab, f_rows = n_rows;
+        out.write(magic, 8);
+        out.write((const char *)&f_vocab, sizeof(f_vocab));
+        out.write((const char *)&f_rows, sizeof(f_rows));
+        out.write((const char *)&hash, sizeof(hash));
+    }
+
+    const int n_batch = params.n_batch;
+    const int nv = 2*((n_vocab + 1)/2) + 4;
+    std::vector<uint16_t> log_probs(size_t(n_batch)*nv);
+    std::vector<float> kld_values(compare ? n_scored : 0);
+    std::vector<float> p_diff_values(compare ? n_scored : 0);
+    std::vector<std::thread> workers(std::thread::hardware_concurrency() - 1);
+    llama_batch batch = llama_batch_init(n_batch, 0, 1);
+
+    kl_divergence_result kld;
+    double nll = 0, nll2 = 0;
+    int i_scored = 0;
+    std::map<std::string, std::pair<double, int>> per_conversation;
+
+    if (compare) {
+        printf("\nrow  conversation                 tokens    mean KLD     max KLD\n");
+    }
+    for (int r = 0; r < n_rows; ++r) {
+        const auto & row = rows[r];
+        const int n_tokens = row.tokens.size();
+        const int first = row.n_input - 1;
+        const int last  = n_tokens - 1;
+        const int row_start = i_scored;
+        kl_divergence_result row_kld;
+
+        llama_kv_cache_clear(ctx);
+        for (int b = 0; b < n_tokens; b += n_batch) {
+            const int n = std::min(n_batch, n_tokens - b);
+            common_batch_clear(batch);
+            for (int k = 0; k < n; ++k) {
+                const int pos = b + k;
+                common_batch_add(batch, row.tokens[pos], pos, { 0 }, pos >= first && pos < last);
+            }
+            if (llama_decode(ctx, batch)) {
+                fprintf(stderr, "%s: failed to eval row %d\n", __func__, r);
+                llama_batch_free(batch);
+                return;
+            }
+            const int lo = std::max(b, first);
+            const int hi = std::min(b + n, last);
+            if (hi <= lo) {
+                continue;
+            }
+            const float * logits = llama_get_logits(ctx);
+            if (compare) {
+                if (in.read((char *)log_probs.data(), size_t(hi - lo)*nv*sizeof(uint16_t)).fail()) {
+                    fprintf(stderr, "%s: failed reading log-probs for row %d\n", __func__, r);
+                    llama_batch_free(batch);
+                    return;
+                }
+                process_logits(n_vocab, logits, row.tokens.data() + lo, hi - lo, workers, log_probs, row_kld,
+                        kld_values.data() + i_scored, p_diff_values.data() + i_scored);
+            } else if (out.is_open()) {
+                process_logits(out, n_vocab, logits, row.tokens.data() + lo, hi - lo, workers, log_probs, nll, nll2);
+            } else {
+                for (int i = 0; i < hi - lo; ++i) {
+                    const double v = log_softmax(n_vocab, logits + size_t(i)*n_vocab, row.tokens[lo + i + 1]).log_softmax;
+                    nll -= v;
+                    nll2 += v*v;
+                }
+            }
+            i_scored += hi - lo;
+        }
+
+        if (compare) {
+            const int n_row = i_scored - row_start;
+            float max_kld = 0;
+            for (int i = 0; i < n_row; ++i) max_kld = std::max(max_kld, kld_values[row_start + i]);
+            printf("%4d  %-26.26s %8d  %10.6f  %10.6f\n", r, row.conversation.c_str(), n_row, row_kld.sum_kld/n_row, max_kld);
+            fflush(stdout);
+            auto & c = per_conversation[row.conversation];
+            c.first  += row_kld.sum_kld;
+            c.second += n_row;
+            kld.add(row_kld);
+        }
+    }
+    llama_batch_free(batch);
+
+    if (!compare) {
+        const double mean = nll/n_scored;
+        printf("\nresponse-token PPL over %d tokens: %.4f\n", n_scored, std::exp(mean));
+        return;
+    }
+
+    // Tokens of one conversation are not independent: the standard error below treats each conversation as one sample.
+    const double mean = kld.sum_kld/kld.count;
+    const int n_conv = per_conversation.size();
+    double var = 0;
+    for (const auto & c : per_conversation) {
+        const double d = c.second.first - mean*c.second.second;
+        var += d*d;
+    }
+    const double se = n_conv > 1 ? std::sqrt(var*n_conv/(n_conv - 1))/kld.count : 0.0;
+    printf("\nMean KLD over %zu tokens: %10.6f ± %10.6f (standard error over %d conversations)\n", kld.count, mean, se, n_conv);
+
+    std::map<std::string, std::pair<double, int>> per_type;
+    int offset = 0;
+    for (const auto & row : rows) {
+        for (const auto & span : row.spans) {
+            auto & t = per_type[span.type];
+            for (int i = span.begin; i < span.end; ++i) t.first += kld_values[offset + i];
+            t.second += span.end - span.begin;
+        }
+        offset += row.tokens.size() - row.n_input;
+    }
+    for (const auto & t : per_type) {
+        printf("Mean KLD of %-10s spans: %10.6f over %d tokens\n", t.first.c_str(), t.second.first/t.second.second, t.second.second);
+    }
+    printf("\n");
+
+    print_kld_statistics(kld, kld_values, p_diff_values);
+}
+
 int main(int argc, char ** argv) {
     gpt_params params;
 
@@ -2077,6 +2357,11 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
+    const bool trace = !params.kld_trace.empty();
+    if (trace) {
+        params.logits_all = false;
+    }
+
     const int32_t n_ctx = params.n_ctx;
 
     if (n_ctx <= 0) {
@@ -2084,7 +2369,7 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    const bool ppl = !params.hellaswag && !params.winogrande && !params.multiple_choice && !params.kl_divergence;
+    const bool ppl = !params.hellaswag && !params.winogrande && !params.multiple_choice && !params.kl_divergence && !trace;
 
     if (ppl) {
         const int32_t n_seq = std::max(1, params.n_batch / n_ctx);
@@ -2096,7 +2381,7 @@ int main(int argc, char ** argv) {
         params.n_batch = std::min(params.n_batch, n_kv);
     } else {
         params.n_batch = std::min(params.n_batch, params.n_ctx);
-        if (params.kl_divergence) {
+        if (params.kl_divergence || trace) {
             params.n_parallel = 1;
         } else {
             // ensure there's at least enough seq_ids for HellaSwag
@@ -2180,7 +2465,9 @@ int main(int argc, char ** argv) {
 
     while (true) {
         struct results_perplexity results;
-        if (params.hellaswag) {
+        if (trace) {
+            kl_divergence_trace(ctx, params);
+        } else if (params.hellaswag) {
             hellaswag_score(ctx, params);
         } else if (params.winogrande) {
             winogrande_score(ctx, params);

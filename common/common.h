@@ -386,6 +386,7 @@ struct gpt_params {
     std::string lookup_cache_static  = ""; // path of static ngram cache file for lookup decoding
     std::string lookup_cache_dynamic = ""; // path of dynamic ngram cache file for lookup decoding
     std::string logits_file          = ""; // file for saving *all* logits
+    std::string kld_trace            = ""; // token trace whose response tokens are scored (perplexity)
     std::string rpc_servers          = ""; // comma separated list of RPC servers
 
     std::string cuda_params          = ""; // comma separated list of cuda parameters key=value1,key2=value2
