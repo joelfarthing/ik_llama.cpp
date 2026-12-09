@@ -2093,6 +2093,21 @@ struct kld_trace_row {
     std::vector<kld_trace_span> spans;
 };
 
+static int kld_trace_int(const nlohmann::json & j) {
+    if (!j.is_number_integer() || j.get<long long>() < INT32_MIN || j.get<long long>() > INT32_MAX) {
+        throw std::runtime_error("expected a 32-bit integer, got " + j.dump());
+    }
+    return j.get<int>();
+}
+
+static std::vector<llama_token> kld_trace_tokens(const nlohmann::json & j) {
+    std::vector<llama_token> tokens;
+    for (const auto & t : j) {
+        tokens.push_back(kld_trace_int(t));
+    }
+    return tokens;
+}
+
 static bool load_kld_trace(const std::string & fname, int n_vocab, std::vector<kld_trace_row> & rows) {
     std::ifstream f(fname);
     if (!f) {
@@ -2102,26 +2117,26 @@ static bool load_kld_trace(const std::string & fname, int n_vocab, std::vector<k
     nlohmann::json trace;
     try {
         trace = nlohmann::json::parse(f);
-        if (trace.contains("vocab_size") && trace.at("vocab_size").get<int>() != n_vocab) {
+        if (trace.contains("vocab_size") && kld_trace_int(trace.at("vocab_size")) != n_vocab) {
             fprintf(stderr, "%s: %s was made for a vocabulary of %d tokens, the model has %d\n", __func__, fname.c_str(),
-                    trace.at("vocab_size").get<int>(), n_vocab);
+                    kld_trace_int(trace.at("vocab_size")), n_vocab);
             return false;
         }
         const auto & jrows = trace.at("rows");
-        for (size_t i = 0; i < jrows.size(); ++i) {
+        for (int i = 0; i < (int)jrows.size(); ++i) {
             const auto & jr = jrows[i];
             kld_trace_row row;
-            row.tokens = jr.at("input_ids").get<std::vector<llama_token>>();
-            const auto response = jr.at("response_ids").get<std::vector<llama_token>>();
+            row.tokens = kld_trace_tokens(jr.at("input_ids"));
+            const auto response = kld_trace_tokens(jr.at("response_ids"));
             row.n_input = row.tokens.size();
             if (row.n_input < 1 || response.empty()) {
-                fprintf(stderr, "%s: row %zu has an empty context or response\n", __func__, i);
+                fprintf(stderr, "%s: row %d has an empty context or response\n", __func__, i);
                 return false;
             }
             row.tokens.insert(row.tokens.end(), response.begin(), response.end());
             for (auto t : row.tokens) {
                 if (t < 0 || t >= n_vocab) {
-                    fprintf(stderr, "%s: row %zu has token %d outside the vocabulary\n", __func__, i, t);
+                    fprintf(stderr, "%s: row %d has token %d outside the vocabulary\n", __func__, i, t);
                     return false;
                 }
             }
@@ -2133,9 +2148,9 @@ static bool load_kld_trace(const std::string & fname, int n_vocab, std::vector<k
             }
             if (jr.contains("spans")) {
                 for (const auto & js : jr.at("spans")) {
-                    kld_trace_span span{js.at(0).get<int>(), js.at(1).get<int>(), js.at(2).get<std::string>()};
+                    kld_trace_span span{kld_trace_int(js.at(0)), kld_trace_int(js.at(1)), js.at(2).get<std::string>()};
                     if (span.begin < 0 || span.end <= span.begin || span.end > (int)response.size()) {
-                        fprintf(stderr, "%s: row %zu has span [%d, %d) outside its response of %zu tokens\n", __func__, i,
+                        fprintf(stderr, "%s: row %d has span [%d, %d) outside its response of %zu tokens\n", __func__, i,
                                 span.begin, span.end, response.size());
                         return false;
                     }
@@ -2171,8 +2186,6 @@ static uint64_t kld_trace_hash(const std::vector<kld_trace_row> & rows) {
     return h;
 }
 
-// Scores only the response tokens of each row: the logits at positions n_input-1 .. n_tokens-2.
-// Without --kl-divergence it reports the response-token perplexity and, with --kl-divergence-base, saves the log-probs.
 static void kl_divergence_trace(llama_context * ctx, const gpt_params & params) {
     const int n_vocab = llama_n_vocab(llama_get_model(ctx));
     std::vector<kld_trace_row> rows;
@@ -2236,7 +2249,7 @@ static void kl_divergence_trace(llama_context * ctx, const gpt_params & params) 
 
     const int n_batch = params.n_batch;
     const int nv = 2*((n_vocab + 1)/2) + 4;
-    std::vector<uint16_t> log_probs(size_t(n_batch)*nv);
+    std::vector<uint16_t> log_probs(compare || out.is_open() ? size_t(n_batch)*nv : 0);
     std::vector<float> kld_values(compare ? n_scored : 0);
     std::vector<float> p_diff_values(compare ? n_scored : 0);
     std::vector<std::thread> workers(std::thread::hardware_concurrency() - 1);
@@ -2311,6 +2324,10 @@ static void kl_divergence_trace(llama_context * ctx, const gpt_params & params) 
     }
     llama_batch_free(batch);
 
+    if (out.is_open() && !out.flush()) {
+        fprintf(stderr, "%s: failed writing %s\n", __func__, params.logits_file.c_str());
+        return;
+    }
     if (!compare) {
         const double mean = nll/n_scored;
         printf("\nresponse-token PPL over %d tokens: %.4f\n", n_scored, std::exp(mean));
