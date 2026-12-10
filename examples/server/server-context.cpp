@@ -601,6 +601,7 @@ void server_slot::reset() {
     rewind_status = false;
 
     generated_token_probs.clear();
+    generated_ids.clear();
     checkpoint_pos = -1;
     image_just_processed = false;
     do_checkpoint = false;
@@ -2309,6 +2310,7 @@ bool server_context::process_token(completion_token_output& result, server_slot&
     // EOG is a control token, not content; keep it out even with --special.
     const std::string token_str = is_eog ? "" : result.text_to_send;
     slot.sampled = result.tok;
+    slot.generated_ids.push_back(result.tok);
 
     // search stop word and delete it
     slot.last_gentxt_len = slot.generated_text.size();
@@ -2744,6 +2746,7 @@ void server_context::send_final_response(server_slot& slot) {
         {"stop",                true},
         {"model",               params_base.model_alias},
         {"tokens_predicted",    slot.n_decoded},
+        {"tokens",              slot.generated_ids},
         {"tokens_evaluated",    slot.n_prompt_tokens},
         {"generation_settings", get_formatted_generation(slot)},
         {"prompt",              slot.prompt},
