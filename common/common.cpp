@@ -2779,6 +2779,16 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         params.kl_divergence = true;
         return true;
     }
+    if (arg == "--kld-trace") {
+        CHECK_ARG
+        params.kld_trace = argv[i];
+        return true;
+    }
+    if (arg == "--kld-dump") {
+        CHECK_ARG
+        params.kld_dump = argv[i];
+        return true;
+    }
     if (arg == "--ignore-eos") {
         params.ignore_eos = true;
         return true;
@@ -3642,6 +3652,8 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "perplexity",  "       --multiple-choice-tasks N",
                                                                         "number of tasks to use when computing the multiple choice score (default: %zu)", params.multiple_choice_tasks });
     options.push_back({ "perplexity",  "       --kl-divergence",        "computes KL-divergence to logits provided via --kl-divergence-base" });
+    options.push_back({ "perplexity",  "       --kld-trace FNAME",      "scores only the response tokens of the rows in a JSON token trace, with --kl-divergence-base" });
+    options.push_back({ "perplexity",  "       --kld-dump FNAME",       "with --kld-trace and --kl-divergence: writes the KLD of each scored token as float32, in trace order" });
     options.push_back({ "perplexity",  "       --ppl-stride N",         "stride for perplexity calculation (default: %d)", params.ppl_stride });
     options.push_back({ "perplexity",  "       --ppl-output-type {0,1}",
                                                                         "output type for perplexity calculation (default: %d)", params.ppl_output_type });
