@@ -256,6 +256,7 @@ struct mtp_last_embd {
     std::vector<float> embd;
     float prob = 0.0f;
     int   last_id = -1;
+    int   logits_idx = -1;
 };
 
 struct common_speculative_state_mtp : public common_speculative_state {
@@ -279,6 +280,16 @@ struct common_speculative_state_mtp : public common_speculative_state {
     int n_embd = 0;
     std::unordered_map<llama_seq_id, std::vector<float>> target_hidden_by_seq;
     std::unordered_map<llama_seq_id, mtp_last_embd> draft_cache_by_seq;
+
+    void sample_pending(llama_seq_id seq_id = -1, bool need_prob = true) {
+        for (auto & [id, last] : draft_cache_by_seq) {
+            if (last.logits_idx >= 0) {
+                last.last_id = common_sampler_sample_speculative(nullptr, ctx_mtp, last.logits_idx,
+                        id != seq_id || need_prob ? &last.prob : nullptr);
+                last.logits_idx = -1;
+            }
+        }
+    }
 
     common_speculative_state_mtp(
             enum common_speculative_type type,
@@ -2969,13 +2980,13 @@ static void mtp_invalidate_cached_draft(common_speculative_state_mtp & state, ll
     }
 
     it->second.last_id = -1;
-    it->second.prob = 0.0f;
+    it->second.logits_idx = -1;
 }
 
 static void mtp_invalidate_cached_drafts(common_speculative_state_mtp & state) {
     for (auto & entry : state.draft_cache_by_seq) {
         entry.second.last_id = -1;
-        entry.second.prob = 0.0f;
+        entry.second.logits_idx = -1;
     }
 }
 
@@ -3145,6 +3156,7 @@ static int32_t mtp_accept_batch(
     if (!llama_set_draft_input_hidden_state_copy(state.ctx_mtp, hidden_rows, hidden_rows_floats)) {
         return -1;
     }
+    state.sample_pending();
     if (mtp_update_kv_cache(state.ctx_mtp, accepted_batch, false, state.mtp_heads_active) != 0) {
         return -1;
     }
@@ -3166,7 +3178,7 @@ static int32_t mtp_accept_batch(
         if (!llama_set_draft_input_hidden_state_copy(state.ctx_mtp, last.embd.data(), last.embd.size())) {
             return -1;
         }
-        last.last_id = common_sampler_sample_speculative(nullptr, state.ctx_mtp, accepted_batch.n_tokens - 1, &last.prob);
+        last.logits_idx = accepted_batch.n_tokens - 1;
     }
 
     return 0;
@@ -3296,6 +3308,7 @@ int32_t common_speculative_on_target_batch(
     if (!llama_set_draft_input_hidden_state_copy(mtp_state->ctx_mtp, conditioned_hidden_rows, hidden_rows_storage.size())) {
         return -1;
     }
+    mtp_state->sample_pending();
     const int32_t ret = mtp_update_kv_cache(mtp_state->ctx_mtp, batch, true, mtp_state->mtp_heads_active);
     mtp_invalidate_cached_draft(*mtp_state, seq_id);
     return ret;
@@ -3405,15 +3418,16 @@ std::vector<llama_token> mtp_speculative_gen_draft(
     llama_set_mtp_op_type(ctx, MTP_OP_DRAFT_GEN);
 
     float prob;
-    auto prob_ptr = p_min > 0 ? &prob : nullptr;
+    auto prob_ptr = n_draft > 1 && p_min > 0 ? &prob : nullptr;
 
     llama_token current_input_id = id_last;
     llama_pos current_n_past = n_past;
 
     auto & last = mtp_get_last_embd(state, seq_id);
+    state.sample_pending(seq_id, prob_ptr != nullptr);
     int i0 = 0;
     if (last.last_id >= 0) {
-        if (last.prob < p_min) {
+        if (prob_ptr && last.prob < p_min) {
             n_draft = 1;
         }
         current_input_id = last.last_id;
