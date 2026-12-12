@@ -4786,7 +4786,6 @@ void server_context::speculative_decoding_accept() {
         if (!common_speculative_commit(
             slot.spec,
             ctx,
-            slot.ctx_sampling,
             slot.id,
             sampled_before,
             ids,
@@ -5601,10 +5600,7 @@ void server_context::update_slots() {
             }
             if (common_speculative_before_draft(
                     slot.spec,
-                    model,
                     ctx,
-                    slot.ctx_sampling,
-                    slot.sparams,
                     slot.id,
                     n_past_pre_spec,
                     slot.sampled,

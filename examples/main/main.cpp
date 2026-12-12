@@ -1029,10 +1029,7 @@ int main(int argc, char ** argv) {
                     if (common_speculative_needs_checkpoint(model)) {
                         if (!common_speculative_before_draft(
                             spec,
-                            model,
                             ctx,
-                            ctx_sampling,
-                            sparams,
                             0,
                             n_past,
                             sampled_before,
@@ -1078,7 +1075,6 @@ int main(int argc, char ** argv) {
                         if (!common_speculative_commit(
                             spec,
                             ctx,
-                            ctx_sampling,
                             0,
                             sampled_before,
                             ids,
