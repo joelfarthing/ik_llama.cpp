@@ -628,8 +628,7 @@ void server_slot::reset() {
     json_schema = json();
     generated_tool_call_ids.clear();
 
-    anthropic_thinking_block_started = false;
-    anthropic_text_block_started = false;
+    anthropic_stream = {};
 
     oai_resp_thinking_block_started = false;
     oai_resp_text_block_started = false;
@@ -2662,21 +2661,15 @@ void server_context::send_partial_response(server_slot& slot, completion_token_o
     if (server_response_needs_chat_parse(slot.params.oaicompat)) {
         slot.update_chat_msg(true, res->oaicompat_msg_diffs);
 
-        res->anthropic_has_reasoning = !slot.chat_msg.reasoning_content.empty();
-
-        res->anthropic_thinking_block_started = slot.anthropic_thinking_block_started;
-        res->anthropic_text_block_started = slot.anthropic_text_block_started;
+        if (slot.params.oaicompat == OAICOMPAT_TYPE_ANTHROPIC) {
+            res->anthropic_stream = slot.anthropic_stream;
+            slot.anthropic_stream.append(res->oaicompat_msg_diffs);
+        }
 
         res->oai_resp_thinking_block_started = slot.oai_resp_thinking_block_started;
         res->oai_resp_text_block_started = slot.oai_resp_text_block_started;
 
         for (const auto& diff : res->oaicompat_msg_diffs) {
-            if (!diff.reasoning_content_delta.empty() && !slot.anthropic_thinking_block_started) {
-                slot.anthropic_thinking_block_started = true;
-            }
-            if (!diff.content_delta.empty() && !slot.anthropic_text_block_started) {
-                slot.anthropic_text_block_started = true;
-            }
             if (!diff.reasoning_content_delta.empty() && !slot.oai_resp_thinking_block_started) {
                 slot.oai_resp_thinking_block_started = true;
             }
@@ -2736,8 +2729,10 @@ void server_context::send_final_response(server_slot& slot) {
     res->oai_resp_message_id = slot.oai_resp_message_id;
     res->n_decoded = slot.n_decoded;
     res->n_prompt_tokens_cache = slot.n_prompt_tokens_cache;
-    res->anthropic_thinking_block_started = slot.anthropic_thinking_block_started;
-    res->anthropic_text_block_started = slot.anthropic_text_block_started;
+    res->anthropic_stream = slot.anthropic_stream;
+    res->oai_resp_thinking_block_started = slot.oai_resp_thinking_block_started;
+    res->oai_resp_text_block_started = slot.oai_resp_text_block_started;
+    res->oai_resp_fc_id = slot.oai_resp_fc_id;
     res->n_prompt_tokens = slot.n_prompt_tokens;
     res->oaicompat_model = slot.task->params.oaicompat_model;
     res->data = json{

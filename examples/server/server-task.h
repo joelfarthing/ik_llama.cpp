@@ -214,10 +214,27 @@ struct server_task_result {
 
 };
 
+struct anthropic_stream_state {
+    enum class block { none, thinking, text, tool_use };
+
+    block   active    = block::none;
+    int32_t index     = -1;
+    size_t  tool_call = std::string::npos;
+
+    size_t                pending_call = std::string::npos;
+    common_chat_tool_call pending;
+
+    void append(const std::vector<common_chat_msg_diff> & diffs, json * events = nullptr);
+    void finish(json & events);
+
+private:
+    void open(block kind, json * events);
+    void open_pending(json * events);
+    void close(json & events) const;
+};
+
 struct server_task_result_cmpl_partial : server_task_result {
-    bool anthropic_has_reasoning = false;
-    bool anthropic_thinking_block_started = false;
-    bool anthropic_text_block_started = false;
+    anthropic_stream_state anthropic_stream;
 
     bool oai_resp_thinking_block_started = false;
     bool oai_resp_text_block_started = false;
@@ -263,9 +280,12 @@ struct server_task_result_cmpl_final : server_task_result {
     std::string oai_resp_id;
     std::string oai_resp_reasoning_id;
     std::string oai_resp_message_id;
+    std::string oai_resp_fc_id;
 
-    bool anthropic_thinking_block_started = false;
-    bool anthropic_text_block_started = false;
+    bool oai_resp_thinking_block_started = false;
+    bool oai_resp_text_block_started = false;
+
+    anthropic_stream_state anthropic_stream;
 
     virtual bool is_stop() override {
         return true;
