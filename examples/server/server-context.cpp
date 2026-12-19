@@ -628,6 +628,7 @@ void server_slot::reset() {
     json_schema = json();
     generated_tool_call_ids.clear();
 
+    anthropic_muse = {};
     anthropic_thinking_block_started = false;
     anthropic_text_block_started = false;
 
@@ -798,6 +799,7 @@ result_timings server_slot::get_timings() const {
 
 const common_chat_msg& server_slot::update_chat_msg(bool is_partial, std::vector<common_chat_msg_diff>& diffs,
     bool filter_tool_calls) {
+    const bool muse = params.chat_parser_params.format == COMMON_CHAT_FORMAT_PEG_MUSE_GLIMMER;
     auto msg_prv_copy = chat_msg;
     common_chat_msg new_msg;
     try {
@@ -816,13 +818,13 @@ const common_chat_msg& server_slot::update_chat_msg(bool is_partial, std::vector
         new_msg.role    = "assistant";
         new_msg.content = generated_text;
     }
-    if (!new_msg.empty()) {
+    if (!new_msg.empty() || (muse && !is_partial)) {
         //new_msg.ensure_tool_call_ids_set(generated_tool_call_ids, gen_tool_call_id);
         new_msg.set_tool_call_ids(generated_tool_call_ids, gen_tool_call_id);
         chat_msg = new_msg;
         std::vector<common_chat_msg_diff> all_diffs;
         try {
-            all_diffs = common_chat_msg_diff::compute_diffs(msg_prv_copy, chat_msg);
+            all_diffs = common_chat_msg_diff::compute_diffs(msg_prv_copy, chat_msg, !muse);
         } catch (const std::exception & e) {
             // compute_diffs() rejects non-append-only messages; don't terminate the server.
             LOG_WRN("%s: failed to compute chat message diffs: %s\n", __func__, e.what());
@@ -2660,7 +2662,13 @@ void server_context::send_partial_response(server_slot& slot, completion_token_o
         {"multimodal", false}
     };
     if (server_response_needs_chat_parse(slot.params.oaicompat)) {
+        res->oaicompat_chat_format = slot.params.chat_parser_params.format;
         slot.update_chat_msg(true, res->oaicompat_msg_diffs);
+        if (res->oaicompat == OAICOMPAT_TYPE_ANTHROPIC &&
+                res->oaicompat_chat_format == COMMON_CHAT_FORMAT_PEG_MUSE_GLIMMER) {
+            res->anthropic_muse = slot.anthropic_muse;
+            slot.anthropic_muse.append(res->oaicompat_msg_diffs);
+        }
 
         res->anthropic_has_reasoning = !slot.chat_msg.reasoning_content.empty();
 
@@ -2729,6 +2737,7 @@ void server_context::send_final_response(server_slot& slot) {
     res->oaicompat = slot.params.oaicompat;
     res->oaicompat_cmpl_id = slot.params.oaicompat_cmpl_id;
     if (server_response_needs_chat_parse(slot.params.oaicompat)) {
+        res->oaicompat_chat_format = slot.params.chat_parser_params.format;
         res->oaicompat_msg = slot.update_chat_msg(false, res->oaicompat_msg_diffs);
     }
     res->oai_resp_id = slot.oai_resp_id;
@@ -2736,6 +2745,9 @@ void server_context::send_final_response(server_slot& slot) {
     res->oai_resp_message_id = slot.oai_resp_message_id;
     res->n_decoded = slot.n_decoded;
     res->n_prompt_tokens_cache = slot.n_prompt_tokens_cache;
+    res->anthropic_muse = slot.anthropic_muse;
+    res->oai_resp_thinking_block_started = slot.oai_resp_thinking_block_started;
+    res->oai_resp_text_block_started = slot.oai_resp_text_block_started;
     res->anthropic_thinking_block_started = slot.anthropic_thinking_block_started;
     res->anthropic_text_block_started = slot.anthropic_text_block_started;
     res->n_prompt_tokens = slot.n_prompt_tokens;

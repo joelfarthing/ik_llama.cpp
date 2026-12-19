@@ -138,6 +138,7 @@ struct server_slot {
     std::vector<std::string> generated_tool_call_ids;
     std::unordered_set<size_t> sent_tool_call_names;
 
+    anthropic_muse_stream_state anthropic_muse;
     bool anthropic_thinking_block_started = false;
     bool anthropic_text_block_started = false;
 

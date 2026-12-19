@@ -214,7 +214,18 @@ struct server_task_result {
 
 };
 
+struct anthropic_muse_stream_state {
+    enum class block { none, thinking, text };
+
+    block active = block::none;
+    int32_t index = -1;
+
+    void append(const std::vector<common_chat_msg_diff> & diffs, json * events = nullptr);
+    void close(json & events) const;
+};
+
 struct server_task_result_cmpl_partial : server_task_result {
+    anthropic_muse_stream_state anthropic_muse;
     bool anthropic_has_reasoning = false;
     bool anthropic_thinking_block_started = false;
     bool anthropic_text_block_started = false;
@@ -236,6 +247,7 @@ struct server_task_result_cmpl_partial : server_task_result {
     json to_json_oaicompat_partial();
 
     json to_json_anthropic_partial();
+    void append_anthropic_blocks(json & events);
 
     json to_json_oaicompat_chat_partial();
 
@@ -260,6 +272,10 @@ struct server_task_result_cmpl_partial : server_task_result {
 };
 
 struct server_task_result_cmpl_final : server_task_result {
+    anthropic_muse_stream_state anthropic_muse;
+    bool oai_resp_thinking_block_started = false;
+    bool oai_resp_text_block_started = false;
+
     std::string oai_resp_id;
     std::string oai_resp_reasoning_id;
     std::string oai_resp_message_id;
@@ -282,6 +298,7 @@ struct server_task_result_cmpl_final : server_task_result {
     json to_json_anthropic_final();
 
     json to_json_anthropic_stream();
+    void append_anthropic_blocks(json & events);
 
     json to_json_oaicompat_chat_stream();
 
