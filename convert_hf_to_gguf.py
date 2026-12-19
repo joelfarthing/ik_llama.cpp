@@ -3819,7 +3819,7 @@ class DFlash2DraftModel(DFlashDraftModel):
             added_token = added_vocab.get(i)
             if added_token is not None:
                 if not added_token.get("normalized", True):
-                    token = tokenizer.decode(tokenizer.encode(token, add_special_tokens=False).ids)
+                    token = tokenizer.decode(tokenizer.encode(token, add_special_tokens=False).ids, skip_special_tokens=False)
                 if added_token.get("special", False) or self.does_token_look_special(token):
                     toktypes.append(gguf.TokenType.CONTROL)
                 else:
