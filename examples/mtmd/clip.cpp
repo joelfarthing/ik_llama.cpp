@@ -1002,6 +1002,109 @@ struct clip_graph {
         return gf;
     }
 
+    static constexpr int glimmer_query_step = 1008;
+
+    ggml_cgraph * build_muse_glimmer(std::vector<int32_t> * window_idx) {
+        auto * kernel = ggml_add(ctx0, model.patch_embeddings_0, model.patch_embeddings_1);
+        auto * col = ggml_im2col(ctx0, kernel, build_inp_raw(), patch_size, patch_size, 0, 0, 1, 1, true, GGML_TYPE_F32);
+        auto * inp = ggml_mul_mat(ctx0, ggml_reshape_2d(ctx0, kernel, col->ne[0], n_embd),
+                                        ggml_reshape_2d(ctx0, col, col->ne[0], n_patches));
+        cb(inp, "patch_embd", -1);
+
+        auto * pos = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_patches);
+        ggml_set_name(pos, "position_embd");
+        ggml_set_input(pos);
+        ggml_tensor * pos_x, * pos_y;
+        build_2d_pos_inputs(&pos_x, &pos_y);
+        auto add_pos = [&](ggml_tensor * cur, const clip_layer &) {
+            return build_rope_2d(ctx0, cur, pos_x, pos_y, hparams.rope_theta, false);
+        };
+
+        auto * order = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_patches);
+        auto * inverse = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_patches);
+        ggml_set_name(order, "window_idx");
+        ggml_set_name(inverse, "inv_window_idx");
+        ggml_set_input(order);
+        ggml_set_input(inverse);
+        const int side = hparams.attn_window_size;
+        std::map<int, std::vector<int32_t>> windows;
+        for (int y = 0; y < n_patches_y; y += side) {
+            for (int x = 0; x < n_patches_x; x += side) {
+                const int w = std::min(side, n_patches_x - x);
+                const int h = std::min(side, n_patches_y - y);
+                auto & indices = windows[w * h];
+                for (int j = y; j < y + h; ++j) {
+                    for (int i = x; i < x + w; ++i) {
+                        indices.push_back(j * n_patches_x + i);
+                    }
+                }
+            }
+        }
+        if (window_idx) {
+            for (const auto & group : windows) {
+                window_idx->insert(window_idx->end(), group.second.begin(), group.second.end());
+            }
+        }
+
+        auto attend = [&](ggml_tensor * q, ggml_tensor * k, ggml_tensor * v, int il) {
+            ggml_tensor * out = nullptr;
+            auto append = [&](ggml_tensor * part) {
+                out = out ? ggml_concat(ctx0, out, part, 1) : part;
+            };
+            if ((il + 1) % 4 == 0 || il == n_layer - 1) {
+                const bool fa = ctx->flash_attn_type == CLIP_FLASH_ATTN_TYPE_ENABLED;
+                const int step = fa ? (n_patches % 256 == 0 ? n_patches : 2048) : glimmer_query_step;
+                for (int i = 0; i < n_patches; i += step) {
+                    auto * qi = ggml_view_3d(ctx0, q, d_head, n_head, std::min(step, n_patches - i), q->nb[1], q->nb[2], i * q->nb[2]);
+                    append(build_attn(nullptr, nullptr, qi, k, v, nullptr, kq_scale, il));
+                }
+                return out;
+            }
+
+            auto pack = [&](ggml_tensor * t) {
+                return ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, t, n_embd, n_patches), order);
+            };
+            q = pack(q);
+            k = pack(k);
+            v = pack(v);
+            int offset = 0;
+            for (const auto & [length, indices] : windows) {
+                const int count = indices.size() / length;
+                auto view = [&](ggml_tensor * t) {
+                    return ggml_view_4d(ctx0, t, d_head, n_head, length, count,
+                            d_head * t->nb[0], t->nb[1], length * t->nb[1], offset * t->nb[1]);
+                };
+                auto * qw = ggml_permute(ctx0, view(q), 0, 2, 1, 3);
+                auto * kw = ggml_permute(ctx0, view(k), 0, 2, 1, 3);
+                auto * vw = ggml_cont(ctx0, ggml_permute(ctx0, view(v), 1, 2, 0, 3));
+                auto * scores = ggml_soft_max_ext(ctx0, ggml_mul_mat(ctx0, kw, qw), nullptr, kq_scale, 0.0f);
+                auto * values = ggml_mul_mat(ctx0, vw, scores);
+                append(ggml_cont_2d(ctx0, ggml_permute(ctx0, values, 0, 2, 1, 3), n_embd, length * count));
+                offset += length * count;
+            }
+            return ggml_get_rows(ctx0, out, inverse);
+        };
+        auto layers = model.layers;
+        for (auto & layer : layers) {
+            for (auto w : {&layer.q_w, &layer.k_w, &layer.v_w, &layer.o_w, &layer.ff_up_w, &layer.ff_down_w}) {
+                *w = ggml_cast(ctx0, *w, GGML_TYPE_F32);
+            }
+        }
+        auto * cur = build_vit(inp, n_patches, NORM_TYPE_NORMAL, hparams.ffn_op, pos, add_pos, attend, layers.data());
+        cb(cur, "encoder_out", -1);
+
+        cur = build_patch_merge_permute(cur, hparams.n_merge);
+        const int merged = cur->ne[1];
+        cur = ggml_reshape_3d(ctx0, cur, n_embd, hparams.n_merge * hparams.n_merge, merged);
+        cur = ggml_cont_2d(ctx0, ggml_permute(ctx0, cur, 1, 0, 2, 3), model.mm_0_w->ne[0], merged);
+        cur = ggml_gelu_erf(ctx0, ggml_mul_mat(ctx0, ggml_cast(ctx0, model.mm_0_w, GGML_TYPE_F32), cur));
+        cur = ggml_gelu_erf(ctx0, ggml_mul_mat(ctx0, ggml_cast(ctx0, model.mm_1_w, GGML_TYPE_F32), cur));
+        cur = ggml_mul_mat(ctx0, ggml_cast(ctx0, model.mm_2_w, GGML_TYPE_F32), cur);
+        cb(cur, "projected", -1);
+        ggml_build_forward_expand(gf, cur);
+        return gf;
+    }
+
     ggml_cgraph * build_minimax_m3_vl() {
         GGML_ASSERT(model.patch_bias == nullptr);
         GGML_ASSERT(model.class_embedding == nullptr);
@@ -2923,7 +3026,9 @@ private:
                 norm_type norm_t,
                 ffn_op_type ffn_t,
                 ggml_tensor * learned_pos_embd,
-                std::function<ggml_tensor *(ggml_tensor *, const clip_layer &)> add_pos
+                std::function<ggml_tensor *(ggml_tensor *, const clip_layer &)> add_pos,
+                std::function<ggml_tensor *(ggml_tensor *, ggml_tensor *, ggml_tensor *, int)> attend = nullptr,
+                const clip_layer * layers = nullptr
             ) {
         if (learned_pos_embd) {
             inp = ggml_add(ctx0, inp, learned_pos_embd);
@@ -2940,7 +3045,7 @@ private:
 
         // loop over layers
         for (int il = 0; il < n_layer; il++) {
-            auto & layer = model.layers[il];
+            const auto & layer = layers ? layers[il] : model.layers[il];
             ggml_tensor * cur = inpL; // inpL = residual, cur = hidden_states
 
             // layernorm1
@@ -3045,8 +3150,12 @@ private:
                     cb(Vcur, "Vcur_normed", il);
                 }
 
-                cur = build_attn(layer.o_w, layer.o_b,
-                    Qcur, Kcur, Vcur, nullptr, kq_scale, il);
+                if (attend) {
+                    cur = ggml_mul_mat(ctx0, layer.o_w, attend(Qcur, Kcur, Vcur, il));
+                    cur = ggml_add(ctx0, cur, layer.o_b);
+                } else {
+                    cur = build_attn(layer.o_w, layer.o_b, Qcur, Kcur, Vcur, nullptr, kq_scale, il);
+                }
                 cb(cur, "attn_out", il);
             }
 
@@ -3661,7 +3770,7 @@ private:
     }
 };
 
-static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32_batch & imgs) {
+static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32_batch & imgs, std::vector<int32_t> * window_idx = nullptr) {
     GGML_ASSERT(imgs.entries.size() == 1 && "n_batch > 1 is not supported");
     clip_graph graph(ctx, *imgs.entries[0]);
 
@@ -3695,6 +3804,10 @@ static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32
         case PROJECTOR_TYPE_GLM4V:
             {
                 res = graph.build_glm4v();
+            } break;
+        case PROJECTOR_TYPE_MUSE_GLIMMER:
+            {
+                res = graph.build_muse_glimmer(window_idx);
             } break;
         case PROJECTOR_TYPE_INKLING2V:
             {
@@ -4199,6 +4312,15 @@ struct clip_model_loader {
                             LOG_WRN("%s: more info: https://github.com/ggml-org/llama.cpp/issues/16842\n\n", __func__);
                         }
                     } break;
+                case PROJECTOR_TYPE_MUSE_GLIMMER:
+                    {
+                        hparams.ffn_op = FFN_GELU_ERF;
+                        log_ffn_op = "gelu_erf";
+                        get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge);
+                        hparams.rope_theta = 10000.0f;
+                        hparams.set_limit_image_tokens(1, 4096);
+                        hparams.set_warmup_n_tokens(1024);
+                    } break;
                 case PROJECTOR_TYPE_INKLING2V:
                     {
                         hparams.ffn_op = FFN_GELU_ERF;
@@ -4505,6 +4627,13 @@ struct clip_model_loader {
         }
 
         switch (model.proj_type) {
+            case PROJECTOR_TYPE_MUSE_GLIMMER:
+                {
+                    hparams.attn_window_size = std::sqrt(model.position_embeddings->ne[1]);
+                    model.mm_0_w = get_tensor(string_format(TN_LLAVA_PROJ, 0, "weight"));
+                    model.mm_1_w = get_tensor(string_format(TN_LLAVA_PROJ, 1, "weight"));
+                    model.mm_2_w = get_tensor(string_format(TN_LLAVA_PROJ, 2, "weight"));
+                } break;
             case PROJECTOR_TYPE_INKLING2V:
                 {
                     // from the generic path
@@ -5374,6 +5503,20 @@ struct img_tool {
         }
     }
 
+    static void fit_token_limits(int & w, int & h, bool portrait, int min_tokens, int max_tokens) {
+        while (w * h < min_tokens || w * h > max_tokens) {
+            int & shorter = portrait ? w : h;
+            int & longer  = portrait ? h : w;
+            const int lo = (min_tokens + shorter - 1) / shorter;
+            const int hi = max_tokens / shorter;
+            if (lo <= hi) {
+                longer = std::clamp(longer, lo, hi);
+                break;
+            }
+            --shorter;
+        }
+    }
+
     static void preprocess_pixtral(const clip_image_u8 & src, clip_image_f32 & dst, const clip_hparams & params) {
         const int step = params.patch_size * params.n_merge;
         const double ratio = double(std::max(src.nx, src.ny)) / params.image_longest_edge;
@@ -5386,17 +5529,7 @@ struct img_tool {
         const int min_tokens = params.image_min_pixels / (step * step);
         const int max_tokens = params.image_max_pixels / (step * step);
         auto [w, h] = calc_size_preserved_ratio({aligned(src.nx), aligned(src.ny)}, 1, min_tokens, max_tokens);
-        while (w * h < min_tokens || w * h > max_tokens) {
-            int & shorter = src.nx < src.ny ? w : h;
-            int & longer  = src.nx < src.ny ? h : w;
-            const int lo = (min_tokens + shorter - 1) / shorter;
-            const int hi = max_tokens / shorter;
-            if (lo <= hi) {
-                longer = std::clamp(longer, lo, hi);
-                break;
-            }
-            --shorter;
-        }
+        fit_token_limits(w, h, src.nx < src.ny, min_tokens, max_tokens);
         dst.nx = w * step;
         dst.ny = h * step;
         dst.buf.resize(3 * dst.nx * dst.ny);
@@ -5789,11 +5922,137 @@ private:
     }
 };
 
+static clip_image_size glimmer_grid_size(clip_image_size size, int cell, int max_tokens) {
+    double h = double(size.height) / cell;
+    double w = double(size.width) / cell;
+    if (h * w > max_tokens) {
+        const double ratio = w / h;
+        h = std::sqrt(max_tokens / ratio);
+        w = h * ratio;
+    }
+
+    clip_image_size best{std::max(1, int(std::nearbyint(w))), std::max(1, int(std::nearbyint(h)))};
+    double error = INFINITY;
+    // Meta breaks ties in Python set order, including slots taken by invalid candidates.
+    uint8_t used = 0;
+    uint8_t best_slot = 8;
+    for (int y = int(h); y <= int(std::ceil(h)); ++y) {
+        for (int x = int(w); x <= int(std::ceil(w)); ++x) {
+            constexpr uint64_t seed = 2870177450012600261ULL;
+            uint64_t hash = seed;
+            for (int lane : {y, x}) {
+                hash += lane * 14029467366897019727ULL;
+                hash = ((hash << 31) | (hash >> 33)) * 11400714785074694791ULL;
+            }
+            hash += 2 ^ seed ^ 3527539;
+            if (hash == UINT64_MAX) {
+                hash = 1546275796;
+            }
+            uint8_t slot = hash & 7;
+            while (used & (1 << slot)) {
+                hash >>= 5;
+                slot = (5 * slot + 1 + hash) & 7;
+            }
+            used |= 1 << slot;
+            if (x < 1 || y < 1 || x * y > max_tokens) {
+                continue;
+            }
+            const double diff = std::abs(double(y) / x - double(size.height) / size.width);
+            if (diff < error || (diff == error && slot < best_slot)) {
+                best_slot = slot;
+                best = {x, y};
+                error = diff;
+            }
+        }
+    }
+    return best;
+}
+
+static clip_image_u8 glimmer_resize(const clip_image_u8 & img, clip_image_size size) {
+    auto pass = [](const clip_image_u8 & src, int width, bool vertical) {
+        const int length = vertical ? src.ny : src.nx;
+        const int rows = vertical ? src.nx : src.ny;
+        clip_image_u8 dst{vertical ? rows : width, vertical ? width : rows, {}};
+        dst.buf.resize(size_t(width) * rows * 3);
+        const double scale = double(length) / width;
+        const double filter = std::max(1.0, scale);
+        const double support = 3 * filter;
+        constexpr int bits = 22;
+        constexpr int precision = 1 << bits;
+        std::vector<double> taps(2 * int(std::ceil(support)) + 1);
+        std::vector<int32_t> weights(taps.size());
+        for (int x = 0; x < width; ++x) {
+            const double center = (x + 0.5) * scale;
+            const int first = std::max(0, int(center - support + 0.5));
+            const int end = std::min(length, int(center + support + 0.5));
+            double sum = 0;
+            for (int i = first; i < end; ++i) {
+                const double t = std::abs(i + 0.5 - center) / filter;
+                const double a = std::acos(-1.0) * t;
+                taps[i - first] = t == 0 ? 1 : t >= 3 ? 0 : (std::sin(a) / a) * (std::sin(a / 3) / (a / 3));
+                sum += taps[i - first];
+            }
+            for (int i = 0; i < end - first; ++i) {
+                weights[i] = std::round(taps[i] / sum * precision);
+            }
+            for (int y = 0; y < rows; ++y) {
+                const uint8_t * in = src.buf.data() + size_t(y) * (vertical ? 1 : length) * 3;
+                uint8_t * out = dst.buf.data() + (vertical ? size_t(x) * rows + y : size_t(y) * width + x) * 3;
+                for (int c = 0; c < 3; ++c) {
+                    int32_t acc = precision / 2;
+                    for (int i = first; i < end; ++i) {
+                        acc += in[size_t(i) * (vertical ? rows : 1) * 3 + c] * weights[i - first];
+                    }
+                    out[c] = std::clamp(acc >> bits, 0, 255);
+                }
+            }
+        }
+        return dst;
+    };
+    // Pillow 13 can run the vertical pass first. Rounding between passes makes the order significant.
+    if (size.height < img.ny && img.ny - size.height > 2 * (img.nx - size.width)) {
+        return pass(pass(img, size.height, true), size.width, false);
+    }
+    return pass(pass(img, size.width, false), size.height, true);
+}
+
 bool clip_image_preprocess(struct clip_ctx * ctx, const clip_image_u8 * img, struct clip_image_f32_batch * res_imgs) {
     clip_image_size original_size{img->nx, img->ny};
     auto & params = ctx->model.hparams;
 
     switch (ctx->proj_type()) {
+        case PROJECTOR_TYPE_MUSE_GLIMMER:
+            {
+                if (img->nx <= 0 || img->ny <= 0) {
+                    LOG_ERR("%s: invalid Glimmer image size %d x %d\n", __func__, img->nx, img->ny);
+                    return false;
+                }
+                const int cell = params.patch_size * params.n_merge;
+                const int min_tokens = params.image_min_pixels / (cell * cell);
+                const int max_tokens = clip_get_image_max_tokens(ctx);
+                auto [w, h] = glimmer_grid_size(original_size, cell, max_tokens);
+                if (w * h < min_tokens) {
+                    const auto size = img_tool::calc_size_preserved_ratio(original_size, cell, params.image_min_pixels, params.image_max_pixels);
+                    w = size.width / cell;
+                    h = size.height / cell;
+                    img_tool::fit_token_limits(w, h, img->nx < img->ny, min_tokens, max_tokens);
+                }
+                // Stay below build_attn's per-head split, which exceeds the graph capacity.
+                const int graph_limit = ((1 << 28) - 1) / clip_graph::glimmer_query_step / params.n_head / params.n_merge / params.n_merge;
+                if (w * h > std::min(max_tokens, graph_limit)) {
+                    LOG_ERR("%s: Glimmer image %d x %d needs %d tokens (budget %d, graph limit %d)\n",
+                            __func__, img->nx, img->ny, w * h, max_tokens, graph_limit);
+                    return false;
+                }
+                const clip_image_size size{w * cell, h * cell};
+                clip_image_f32_ptr res(clip_image_f32_init());
+                if (size.width == img->nx && size.height == img->ny) {
+                    normalize_image_u8_to_f32(*img, *res, params.image_mean, params.image_std);
+                } else {
+                    normalize_image_u8_to_f32(glimmer_resize(*img, size), *res, params.image_mean, params.image_std);
+                }
+                res_imgs->entries.push_back(std::move(res));
+            } break;
         case PROJECTOR_TYPE_INKLING2V:
             {
                 // pad to a multiple of patch_size * n_merge; black = -1.0
@@ -6411,6 +6670,7 @@ int clip_n_output_tokens(const struct clip_ctx * ctx, struct clip_image_f32 * im
         case PROJECTOR_TYPE_LFM2:
         case PROJECTOR_TYPE_KIMIVL:
         case PROJECTOR_TYPE_KIMIK25:
+        case PROJECTOR_TYPE_MUSE_GLIMMER:
         case PROJECTOR_TYPE_INKLING2V:
             {
                 // dynamic size
@@ -6590,7 +6850,8 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
 
     // build the inference graph
     ggml_backend_sched_reset(ctx->sched.get());
-    ggml_cgraph * gf = clip_image_build_graph(ctx, imgs);
+    std::vector<int32_t> window_idx;
+    ggml_cgraph * gf = clip_image_build_graph(ctx, imgs, &window_idx);
     ggml_backend_sched_alloc_graph(ctx->sched.get(), gf);
 
     // set inputs
@@ -6760,6 +7021,44 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
                     pos_x[i] = i % n_cols;
                     pos_y[i] = i / n_cols;
                 }
+                set_input_i32("pos_x", pos_x);
+                set_input_i32("pos_y", pos_y);
+            } break;
+        case PROJECTOR_TYPE_MUSE_GLIMMER:
+            {
+                const int side = hparams.attn_window_size;
+                const int dim = hparams.n_embd;
+                std::vector<float> table(ggml_nelements(model.position_embeddings));
+                ggml_backend_tensor_get(model.position_embeddings, table.data(), 0, ggml_nbytes(model.position_embeddings));
+                std::vector<float> pos(num_patches * dim);
+                std::vector<int32_t> pos_x(num_patches), pos_y(num_patches);
+                for (int i = 0; i < num_patches; ++i) {
+                    const int x = i % pos_w;
+                    const int y = i / pos_w;
+                    pos_x[i] = x + 1;
+                    pos_y[i] = y + 1;
+
+                    const float sx = (x + 0.5f) * side / pos_w - 0.5f;
+                    const float sy = (y + 0.5f) * side / pos_h - 0.5f;
+                    const int x0 = std::floor(sx);
+                    const int y0 = std::floor(sy);
+                    for (int v = std::max(y0, 0); v <= std::min(y0 + 1, side - 1); ++v) {
+                        for (int u = std::max(x0, 0); u <= std::min(x0 + 1, side - 1); ++u) {
+                            const float weight = (1 - std::abs(sx - u)) * (1 - std::abs(sy - v));
+                            const float * src = table.data() + (v * side + u) * dim;
+                            for (int c = 0; c < dim; ++c) {
+                                pos[i * dim + c] += weight * src[c];
+                            }
+                        }
+                    }
+                }
+                std::vector<int32_t> inverse(num_patches);
+                for (int i = 0; i < num_patches; ++i) {
+                    inverse[window_idx[i]] = i;
+                }
+                set_input_i32("window_idx", window_idx);
+                set_input_i32("inv_window_idx", inverse);
+                set_input_f32("position_embd", pos);
                 set_input_i32("pos_x", pos_x);
                 set_input_i32("pos_y", pos_y);
             } break;
@@ -7130,6 +7429,7 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
         case PROJECTOR_TYPE_KIMIK25:
         case PROJECTOR_TYPE_DEEPSEEK4V:
         case PROJECTOR_TYPE_DEEPSEEK41:
+        case PROJECTOR_TYPE_MUSE_GLIMMER:
         case PROJECTOR_TYPE_INKLING2V:
             return ctx->model.mm_2_w->ne[1];
         case PROJECTOR_TYPE_COGVLM:

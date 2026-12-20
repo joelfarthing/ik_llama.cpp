@@ -288,6 +288,10 @@ struct mtmd_context {
             img_beg = "]<]start of image[>[";
             img_end = "]<]end of image[>[";
 
+        } else if (proj == PROJECTOR_TYPE_MUSE_GLIMMER) {
+            img_beg = "<|image_start|>";
+            img_end = "<|image_end|>";
+
         } else if (proj == PROJECTOR_TYPE_LLAMA4) {
             // (more details in mtmd_context constructor)
             img_beg = "<|image_start|>";
